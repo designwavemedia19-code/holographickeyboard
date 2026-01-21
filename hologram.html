@@ -1,0 +1,784 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Holographic Keyboard</title>
+    <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        body {
+            background-color: #000;
+            color: #00f3ff;
+            font-family: 'Courier New', Courier, monospace;
+            overflow: hidden;
+            margin: 0;
+            padding: 0;
+        }
+        
+        .holo-text {
+            text-shadow: 0 0 5px #00f3ff, 0 0 10px #00f3ff;
+        }
+
+        .holo-container {
+            position: relative;
+            width: 100vw;
+            height: 100vh;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+        }
+
+        #output-container {
+            width: 90%;
+            max-width: 800px;
+            margin-bottom: 10px;
+            padding: 10px 15px;
+            border: 1px solid #00f3ff;
+            background: rgba(0, 0, 0, 0.5); 
+            box-shadow: 0 0 15px rgba(0, 243, 255, 0.2);
+            border-radius: 8px;
+            min-height: 50px;
+            display: flex;
+            align-items: center;
+            z-index: 10;
+        }
+
+        #typed-text {
+            width: 100%;
+            background: transparent;
+            border: none;
+            color: #fff;
+            font-size: 1.5rem;
+            outline: none;
+            font-family: inherit;
+        }
+
+        #canvas-wrapper {
+            position: relative;
+            box-shadow: 0 0 30px rgba(0, 243, 255, 0.2);
+            border: 1px solid rgba(0, 243, 255, 0.3);
+            border-radius: 12px;
+            overflow: hidden;
+        }
+
+        #loading {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0,0,0,0.9);
+            display: flex;
+            justify-content: center;
+            align-items: center;
+            z-index: 50;
+            flex-direction: column;
+        }
+        
+        .spinner {
+            width: 50px;
+            height: 50px;
+            border: 5px solid #00f3ff;
+            border-top: 5px solid transparent;
+            border-radius: 50%;
+            animation: spin 1s linear infinite;
+        }
+
+        @keyframes spin {
+            0% { transform: rotate(0deg); }
+            100% { transform: rotate(360deg); }
+        }
+
+        video {
+            transform: scaleX(-1);
+            display: none;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading">
+        <div class="spinner mb-4"></div>
+        <div class="text-xl holo-text">Initializing Holographic Interface...</div>
+        <div class="text-sm text-gray-400 mt-2">Please allow camera access</div>
+    </div>
+
+    <div class="holo-container">
+        <h1 class="text-3xl mb-4 font-bold holo-text tracking-widest">HOLO-KEYBOARD v1.0</h1>
+        
+        <div id="output-container">
+            <span class="mr-2 text-cyan-400">></span>
+            <input type="text" id="typed-text" placeholder="Waiting for input..." readonly>
+        </div>
+
+        <div id="canvas-wrapper">
+            <canvas id="output_canvas"></canvas>
+            <video id="input_video" playsinline></video>
+        </div>
+        
+        <div class="mt-2 text-center text-xs text-cyan-300 opacity-80 z-10 bg-black/50 p-2 rounded">
+            <p class="font-bold mb-1">HOLOGRAPHIC CONTROL INSTRUCTIONS</p>
+            <div class="flex gap-4 justify-center">
+                <span>1. Point & Pinch to Type</span>
+                <span>2. Two Hands to Scale Shapes</span>
+                <span>3. Drag to Trash (Top Right)</span>
+            </div>
+        </div>
+
+        <div class="absolute bottom-2 text-[10px] text-gray-600 w-full text-center">
+            Powered by MediaPipe & OpenCV Concepts | Immersive HCI Project
+        </div>
+    </div>
+
+    <script>
+        const videoElement = document.getElementById('input_video');
+        const canvasElement = document.getElementById('output_canvas');
+        const canvasCtx = canvasElement.getContext('2d');
+        const outputText = document.getElementById('typed-text');
+        const loadingScreen = document.getElementById('loading');
+
+        let canvasWidth = 800;
+        let canvasHeight = 600;
+
+        // Dynamic Resizing
+        function resizeCanvas() {
+            // Calculate available space
+            const maxWidth = window.innerWidth * 0.95;
+            // Reserve space for header (approx 100px) and footer/instructions (approx 100px)
+            const maxHeight = window.innerHeight - 180; 
+
+            // Maintain aspect ratio close to 4:3 or 16:9 if possible, but prioritize fitting
+            let w = maxWidth;
+            let h = w * 0.75; // 4:3 aspect ratio target
+
+            if (h > maxHeight) {
+                h = maxHeight;
+                w = h * (4/3);
+            }
+
+            // Ensure we don't go too small
+            if (w < 320) w = 320;
+            if (h < 240) h = 240;
+
+            canvasWidth = w;
+            canvasHeight = h;
+            
+            canvasElement.width = canvasWidth;
+            canvasElement.height = canvasHeight;
+            
+            // Adjust container width to match canvas so borders look right
+            const container = document.getElementById('output-container');
+            if(container) container.style.maxWidth = `${canvasWidth}px`;
+
+            if (typeof updateDustbinPos === 'function') updateDustbinPos();
+            initKeys();
+        }
+
+        // --- MATH & UTILS ---
+        function lerp(start, end, t) {
+            return start * (1 - t) + end * t;
+        }
+
+        // --- DUSTBIN ---
+        const dustbin = {
+            x: 0,
+            y: 0,
+            size: 60,
+            active: false
+        };
+
+        function updateDustbinPos() {
+            dustbin.x = canvasWidth - 80;
+            dustbin.y = 80;
+        }
+
+        // --- 3D SHAPES ENGINE ---
+        const activeShapes = [];
+        
+        class HoloShape {
+            constructor(type, x, y) {
+                this.type = type; // 'CUBE', 'PYRA', 'SPHR'
+                this.x = x;
+                this.y = y;
+                this.size = 60;
+                this.rotation = { x: 0, y: 0, z: 0 };
+                this.isDragging = false;
+                this.dragOffset = { x: 0, y: 0 };
+                this.color = `hsl(${Math.random() * 360}, 100%, 70%)`;
+            }
+
+            update() {
+                // Auto-rotate if not dragging
+                if (!this.isDragging) {
+                    this.rotation.x += 0.02;
+                    this.rotation.y += 0.03;
+                }
+            }
+
+            draw(ctx) {
+                ctx.save();
+                ctx.translate(this.x, this.y);
+                
+                // Glow
+                ctx.shadowBlur = 15;
+                ctx.shadowColor = this.color;
+                ctx.strokeStyle = this.color;
+                ctx.lineWidth = 2;
+
+                if (this.type === 'CUBE') this.drawCube(ctx);
+                else if (this.type === 'PYRA') this.drawPyramid(ctx);
+                else if (this.type === 'SPHR') this.drawSphere(ctx);
+
+                ctx.restore();
+            }
+
+            drawCube(ctx) {
+                const s = this.size / 2;
+                const points = [
+                    {x: -s, y: -s, z: -s}, {x: s, y: -s, z: -s}, {x: s, y: s, z: -s}, {x: -s, y: s, z: -s},
+                    {x: -s, y: -s, z: s}, {x: s, y: -s, z: s}, {x: s, y: s, z: s}, {x: -s, y: s, z: s}
+                ];
+                this.renderPoints(ctx, points, [
+                    [0,1,2,3,0], [4,5,6,7,4], [0,4], [1,5], [2,6], [3,7]
+                ]);
+            }
+
+            drawPyramid(ctx) {
+                const s = this.size / 1.5;
+                const points = [
+                    {x: 0, y: -s, z: 0}, // Tip
+                    {x: -s, y: s, z: -s}, {x: s, y: s, z: -s}, {x: s, y: s, z: s}, {x: -s, y: s, z: s} // Base
+                ];
+                this.renderPoints(ctx, points, [
+                    [1,2,3,4,1], [0,1], [0,2], [0,3], [0,4]
+                ]);
+            }
+
+            drawSphere(ctx) {
+                // Simple wireframe representation
+                ctx.beginPath();
+                ctx.arc(0, 0, this.size/2, 0, Math.PI * 2);
+                ctx.stroke();
+                
+                // Rotated rings
+                ctx.beginPath();
+                ctx.ellipse(0, 0, this.size/2, this.size/6, this.rotation.x * 2, 0, Math.PI * 2);
+                ctx.stroke();
+                
+                ctx.beginPath();
+                ctx.ellipse(0, 0, this.size/2, this.size/6, this.rotation.y * 2 + Math.PI/2, 0, Math.PI * 2);
+                ctx.stroke();
+            }
+
+            renderPoints(ctx, points, edges) {
+                // Simple 3D projection
+                const projected = points.map(p => {
+                    // Rotate Y
+                    let x = p.x * Math.cos(this.rotation.y) - p.z * Math.sin(this.rotation.y);
+                    let z = p.x * Math.sin(this.rotation.y) + p.z * Math.cos(this.rotation.y);
+                    // Rotate X
+                    let y = p.y * Math.cos(this.rotation.x) - z * Math.sin(this.rotation.x);
+                    
+                    // Simple Orthographic/Perspective approximation
+                    const scale = 1; 
+                    return { x: x * scale, y: y * scale };
+                });
+
+                edges.forEach(edge => {
+                    ctx.beginPath();
+                    ctx.moveTo(projected[edge[0]].x, projected[edge[0]].y);
+                    for(let i=1; i<edge.length; i++) {
+                        ctx.lineTo(projected[edge[i]].x, projected[edge[i]].y);
+                    }
+                    ctx.stroke();
+                });
+            }
+
+            isInside(x, y) {
+                // Simple bounding box for touch
+                return Math.abs(x - this.x) < this.size && Math.abs(y - this.y) < this.size;
+            }
+        }
+
+        // --- KEYBOARD SETUP ---
+        // Top row are spawners now
+        const keys = [
+            ['CUBE', 'PYRA', 'SPHR', 'DEL'],
+            ['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'],
+            ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'],
+            ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'],
+            ['Z', 'X', 'C', 'V', 'B', 'N', 'M', 'CLR'],
+            ['SPACE']
+        ];
+        
+        const keyObjects = [];
+        const gap = 8;
+        
+        function initKeys() {
+            keyObjects.length = 0;
+            const rows = keys.length;
+            const maxCols = 10; 
+            
+            const availableWidth = canvasWidth - (gap * 2);
+            const keyWidth = (availableWidth / maxCols) - gap;
+            
+            // Adaptive height: take up max 40% of screen height or use fixed 45px
+            let keyHeight = Math.min(45, (canvasHeight * 0.4) / rows); 
+            // Ensure minimum usability
+            if (keyHeight < 25) keyHeight = 25;
+
+            const totalHeight = rows * (keyHeight + gap);
+            // Anchor to bottom with padding
+            const startY = canvasHeight - totalHeight - 20; 
+
+            keys.forEach((row, rowIndex) => {
+                const rowWidth = row.length * (keyWidth + gap) - gap;
+                const startX = (canvasWidth - rowWidth) / 2;
+                
+                row.forEach((key, colIndex) => {
+                    let kW = keyWidth;
+                    let kX = startX + colIndex * (keyWidth + gap);
+                    
+                    if (key === 'SPACE') {
+                        kW = rowWidth * 0.6;
+                        kX = (canvasWidth - kW) / 2;
+                    }
+
+                    keyObjects.push({
+                        label: key,
+                        x: kX,
+                        y: startY + rowIndex * (keyHeight + gap),
+                        width: kW,
+                        height: keyHeight,
+                        active: false,
+                        cooldown: 0
+                    });
+                });
+            });
+        }
+
+        // Add CSS to center the wrapper and ensure it doesn't overflow
+        const wrapper = document.getElementById('canvas-wrapper');
+        if (wrapper) {
+            wrapper.style.margin = '0 auto';
+            wrapper.style.maxWidth = '100%';
+        }
+        
+        resizeCanvas();
+
+        // --- TRACKING STATE ---
+        const handStateMap = new Map();
+        
+        class HandController {
+            constructor() {
+                this.x = canvasWidth / 2;
+                this.y = canvasHeight / 2;
+                this.isPinching = false;
+                this.pinchDistance = 0;
+                this.draggingShape = null;
+                this.smoothing = 0.3; // Higher = faster tracking, Lower = smoother
+                this.wasPinchingForKey = false;
+            }
+
+            update(landmarks) {
+                // 1. Calculate raw position (Index Tip)
+                // Mirror logic is crucial here
+                const rawX = (1 - landmarks[8].x) * canvasWidth;
+                const rawY = landmarks[8].y * canvasHeight;
+
+                // 2. Smooth position
+                this.x = lerp(this.x, rawX, this.smoothing);
+                this.y = lerp(this.y, rawY, this.smoothing);
+
+                // 3. Pinch Detection (Thumb Tip to Index Tip)
+                const thumbX = (1 - landmarks[4].x) * canvasWidth;
+                const thumbY = landmarks[4].y * canvasHeight;
+                
+                // We use raw for distance calculation to be responsive
+                const dist = Math.hypot(rawX - thumbX, rawY - thumbY);
+                this.pinchDistance = dist;
+                
+                // Hysteresis for stability - Easier clicking
+                if (this.isPinching && dist > 60) this.isPinching = false;
+                else if (!this.isPinching && dist < 45) this.isPinching = true;
+            }
+        }
+
+        function onResults(results) {
+            loadingScreen.style.display = 'none';
+
+            // 1. Draw Background (Camera)
+            canvasCtx.save();
+            canvasCtx.clearRect(0, 0, canvasWidth, canvasHeight);
+            canvasCtx.translate(canvasWidth, 0);
+            canvasCtx.scale(-1, 1);
+            canvasCtx.drawImage(results.image, 0, 0, canvasWidth, canvasHeight);
+            canvasCtx.restore();
+
+            // 2. Darken overlay for contrast
+            canvasCtx.fillStyle = 'rgba(0, 0, 0, 0.4)'; // Slightly lighter for AR feel
+            canvasCtx.fillRect(0, 0, canvasWidth, canvasHeight);
+
+            // 3. Render Content
+            drawHoloGrid();
+            drawDustbin();
+            drawKeyboard();
+            drawShapes();
+            drawRipples();
+
+            const currentHands = [];
+
+            // 4. Update Hands Data
+            if (results.multiHandLandmarks) {
+                results.multiHandLandmarks.forEach((landmarks, index) => {
+                    let handId = index;
+                    if (results.multiHandedness && results.multiHandedness[index]) {
+                        handId = results.multiHandedness[index].label; 
+                    }
+
+                    if (!handStateMap.has(handId)) {
+                        handStateMap.set(handId, new HandController());
+                    }
+                    const hand = handStateMap.get(handId);
+                    
+                    hand.update(landmarks);
+                    currentHands.push(hand);
+                    
+                    // Draw Hand Skeleton
+                    drawConnectors(canvasCtx, landmarks, HAND_CONNECTIONS, {color: '#00f3ff', lineWidth: 1});
+                    drawLandmarks(canvasCtx, landmarks, {color: '#ff00ff', lineWidth: 1, radius: 2});
+                });
+            }
+
+            // 5. Solve Logic
+            solveInteractions(currentHands);
+
+            // 6. Draw Cursors
+            currentHands.forEach(h => drawCursor(h));
+        }
+
+        function drawDustbin() {
+            canvasCtx.save();
+            canvasCtx.translate(dustbin.x, dustbin.y);
+            
+            // Glow
+            canvasCtx.shadowBlur = dustbin.active ? 30 : 10;
+            canvasCtx.shadowColor = dustbin.active ? '#ff0000' : '#880000';
+            
+            // Icon Body
+            canvasCtx.fillStyle = dustbin.active ? 'rgba(255, 0, 0, 0.5)' : 'rgba(100, 0, 0, 0.3)';
+            canvasCtx.strokeStyle = '#ff0000';
+            canvasCtx.lineWidth = 2;
+            
+            const s = dustbin.size / 2;
+            canvasCtx.beginPath();
+            canvasCtx.rect(-s, -s, dustbin.size, dustbin.size);
+            canvasCtx.fill();
+            canvasCtx.stroke();
+            
+            // Label
+            canvasCtx.fillStyle = '#fff';
+            canvasCtx.font = '10px Courier New';
+            canvasCtx.textAlign = 'center';
+            canvasCtx.fillText("TRASH", 0, 5);
+
+            canvasCtx.restore();
+        }
+
+        function drawShapes() {
+            activeShapes.forEach(shape => {
+                shape.update();
+                shape.draw(canvasCtx);
+            });
+        }
+
+        function solveInteractions(hands) {
+            // STEP 1: ASSIGN GRABS
+            hands.forEach(hand => {
+                if (hand.isPinching) {
+                    // If not already holding something, look for it
+                    if (!hand.draggingShape) {
+                        for (let i = activeShapes.length - 1; i >= 0; i--) {
+                            const s = activeShapes[i];
+                            if (s.isInside(hand.x, hand.y)) {
+                                hand.draggingShape = s;
+                                // Initial drag offset
+                                s.dragOffset.x = s.x - hand.x;
+                                s.dragOffset.y = s.y - hand.y;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    // Release
+                    hand.draggingShape = null;
+                }
+            });
+
+            // STEP 2: PROCESS SHAPES (Move, Scale, Delete)
+            // Group hands by shape
+            activeShapes.forEach((shape, shapeIndex) => {
+                const holders = hands.filter(h => h.draggingShape === shape);
+                
+                shape.isDragging = holders.length > 0;
+
+                if (holders.length === 1) {
+                    // Single Hand Drag
+                    const h = holders[0];
+                    shape.x = h.x + shape.dragOffset.x;
+                    shape.y = h.y + shape.dragOffset.y;
+                    shape.wasDual = false; // Reset dual state
+                } 
+                else if (holders.length >= 2) {
+                    // Dual Hand Scale & Move
+                    const h1 = holders[0];
+                    const h2 = holders[1];
+                    
+                    const dist = Math.hypot(h1.x - h2.x, h1.y - h2.y);
+                    const midX = (h1.x + h2.x) / 2;
+                    const midY = (h1.y + h2.y) / 2;
+
+                    if (!shape.wasDual) {
+                        // Start Dual Gesture
+                        shape.wasDual = true;
+                        shape.startScaleDist = dist;
+                        shape.startSize = shape.size;
+                        // Reset offset relative to midpoint to prevent jumping
+                        shape.dragOffset.x = shape.x - midX;
+                        shape.dragOffset.y = shape.y - midY;
+                    } else {
+                        // Continue Dual Gesture
+                        if (shape.startScaleDist > 0) {
+                            const scale = dist / shape.startScaleDist;
+                            shape.size = Math.max(20, Math.min(300, shape.startSize * scale));
+                        }
+                        shape.x = midX + shape.dragOffset.x;
+                        shape.y = midY + shape.dragOffset.y;
+                    }
+                } else {
+                    shape.wasDual = false;
+                }
+            });
+
+            // STEP 3: DUSTBIN LOGIC (Delete overlapping shapes)
+            let shapeDeleted = false;
+            for (let i = activeShapes.length - 1; i >= 0; i--) {
+                const s = activeShapes[i];
+                const d = Math.hypot(s.x - dustbin.x, s.y - dustbin.y);
+                
+                // If dragging over dustbin
+                if (s.isDragging && d < dustbin.size) {
+                    dustbin.active = true;
+                } else if (!s.isDragging && d < dustbin.size) {
+                    // Dropped in dustbin
+                    activeShapes.splice(i, 1);
+                    shapeDeleted = true;
+                    dustbin.active = false; // flash off
+                }
+            }
+            if (!hands.some(h => h.draggingShape && Math.hypot(h.draggingShape.x - dustbin.x, h.draggingShape.y - dustbin.y) < dustbin.size)) {
+                dustbin.active = false;
+            }
+
+            // STEP 4: KEYBOARD TYPING (Only if not dragging anything)
+            hands.forEach(hand => {
+                if (!hand.draggingShape) {
+                    keyObjects.forEach(key => {
+                        // Hitbox check
+                        if (hand.x >= key.x && hand.x <= key.x + key.width &&
+                            hand.y >= key.y && hand.y <= key.y + key.height) {
+                            
+                            // Hover Visual
+                            canvasCtx.fillStyle = 'rgba(255, 255, 255, 0.2)';
+                            canvasCtx.fillRect(key.x, key.y, key.width, key.height);
+
+                            if (hand.isPinching && !hand.wasPinchingForKey && key.cooldown === 0) {
+                                triggerKey(key);
+                                createRipple(hand.x, hand.y);
+                                hand.wasPinchingForKey = true;
+                            }
+                        }
+                    });
+                    
+                    if (!hand.isPinching) {
+                        hand.wasPinchingForKey = false;
+                    }
+                }
+            });
+        }
+
+        function triggerKey(key) {
+            key.active = true;
+            key.cooldown = 8;
+            setTimeout(() => key.active = false, 150);
+
+            if (key.label === 'SPACE') outputText.value += ' ';
+            else if (key.label === 'DEL') outputText.value = outputText.value.slice(0, -1);
+            else if (key.label === 'CLR') outputText.value = '';
+            else if (key.label === 'CUBE') activeShapes.push(new HoloShape('CUBE', canvasWidth/2, canvasHeight/3));
+            else if (key.label === 'PYRA') activeShapes.push(new HoloShape('PYRA', canvasWidth/2, canvasHeight/3));
+            else if (key.label === 'SPHR') activeShapes.push(new HoloShape('SPHR', canvasWidth/2, canvasHeight/3));
+            else outputText.value += key.label;
+            
+            outputText.scrollLeft = outputText.scrollWidth;
+        }
+
+        function drawCursor(hand) {
+            // Dynamic Cursor
+            const x = hand.x;
+            const y = hand.y;
+            const pinched = hand.isPinching;
+
+            // Inner Dot
+            canvasCtx.beginPath();
+            canvasCtx.arc(x, y, 6, 0, 2 * Math.PI);
+            canvasCtx.fillStyle = pinched ? '#00ff00' : '#00f3ff';
+            canvasCtx.fill();
+
+            // Outer Ring (Pinch Indicator)
+            // Maps 120px->30px to 1->0 progress
+            const maxDist = 120;
+            const progress = Math.max(0, Math.min(1, hand.pinchDistance / maxDist));
+            const radius = 10 + (progress * 30);
+
+            canvasCtx.beginPath();
+            canvasCtx.arc(x, y, radius, 0, 2 * Math.PI);
+            canvasCtx.strokeStyle = pinched ? '#00ff00' : 'rgba(0, 243, 255, 0.6)';
+            canvasCtx.lineWidth = 2;
+            canvasCtx.stroke();
+            
+            // Connection line if close
+            if (hand.pinchDistance < maxDist && !pinched) {
+                 // We don't have thumb pos here easily without re-calc, 
+                 // but the ring is enough visual feedback usually.
+            }
+        }
+
+        // --- VISUALS ---
+        let gridOffset = 0;
+        function drawHoloGrid() {
+            gridOffset = (gridOffset + 0.5) % 40;
+            canvasCtx.beginPath();
+            canvasCtx.strokeStyle = 'rgba(0, 243, 255, 0.1)';
+            canvasCtx.lineWidth = 1;
+            
+            // Vertical lines
+            for (let x = 0; x <= canvasWidth; x += 40) {
+                canvasCtx.moveTo(x, 0);
+                canvasCtx.lineTo(x, canvasHeight);
+            }
+            
+            // Horizontal lines (moving)
+            for (let y = gridOffset; y <= canvasHeight; y += 40) {
+                canvasCtx.moveTo(0, y);
+                canvasCtx.lineTo(canvasWidth, y);
+            }
+            canvasCtx.stroke();
+
+            // Horizon line
+            canvasCtx.beginPath();
+            canvasCtx.strokeStyle = 'rgba(0, 243, 255, 0.3)';
+            canvasCtx.lineWidth = 2;
+            canvasCtx.moveTo(0, canvasHeight/2);
+            canvasCtx.lineTo(canvasWidth, canvasHeight/2);
+            canvasCtx.stroke();
+        }
+
+        function drawKeyboard() {
+            keyObjects.forEach(key => {
+                // Key Logic
+                const isSpecial = ['CUBE', 'PYRA', 'SPHR'].includes(key.label);
+                
+                canvasCtx.shadowBlur = key.active ? 20 : 0;
+                canvasCtx.shadowColor = key.active ? '#ff00ff' : 'transparent';
+                
+                // Style
+                canvasCtx.fillStyle = key.active ? 'rgba(255, 0, 255, 0.4)' : (isSpecial ? 'rgba(255, 255, 0, 0.1)' : 'rgba(0, 243, 255, 0.05)');
+                canvasCtx.strokeStyle = key.active ? '#ff00ff' : (isSpecial ? '#ffff00' : 'rgba(0, 243, 255, 0.6)');
+                canvasCtx.lineWidth = key.active ? 3 : 1;
+
+                // Tactile Shrink Effect
+                let dx = key.x;
+                let dy = key.y;
+                let dw = key.width;
+                let dh = key.height;
+
+                if (key.active) {
+                    const shrink = 2;
+                    dx += shrink;
+                    dy += shrink;
+                    dw -= shrink * 2;
+                    dh -= shrink * 2;
+                }
+
+                // Path
+                const r = 4;
+                canvasCtx.beginPath();
+                // Check if roundRect is supported (it is in modern browsers), fallback if needed
+                if (canvasCtx.roundRect) {
+                    canvasCtx.roundRect(dx, dy, dw, dh, r);
+                } else {
+                    canvasCtx.rect(dx, dy, dw, dh);
+                }
+                canvasCtx.fill();
+                canvasCtx.stroke();
+                
+                canvasCtx.shadowBlur = 0;
+                canvasCtx.fillStyle = isSpecial ? '#ffff00' : '#ffffff';
+                canvasCtx.font = 'bold 16px Courier New';
+                canvasCtx.textAlign = 'center';
+                canvasCtx.textBaseline = 'middle';
+                canvasCtx.fillText(key.label, dx + dw / 2, dy + dh / 2);
+
+                if (key.cooldown > 0) key.cooldown--;
+            });
+        }
+
+        const ripples = [];
+        function createRipple(x, y) {
+            ripples.push({x, y, r: 0, alpha: 1});
+        }
+        function drawRipples() {
+            for (let i = ripples.length - 1; i >= 0; i--) {
+                const r = ripples[i];
+                r.r += 3;
+                r.alpha -= 0.04;
+                if (r.alpha <= 0) {
+                    ripples.splice(i, 1);
+                    continue;
+                }
+                canvasCtx.beginPath();
+                canvasCtx.arc(r.x, r.y, r.r, 0, 2 * Math.PI);
+                canvasCtx.strokeStyle = `rgba(0, 255, 0, ${r.alpha})`;
+                canvasCtx.lineWidth = 2;
+                canvasCtx.stroke();
+            }
+        }
+
+        // --- INIT ---
+        const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7, 
+            minTrackingConfidence: 0.7
+        });
+        hands.onResults(onResults);
+
+        const cam = new Camera(videoElement, {
+            onFrame: async () => await hands.send({image: videoElement}),
+            width: 1280,
+            height: 720
+        });
+        cam.start().catch(e => loadingScreen.innerHTML = `<div class="text-red-500">${e.message}</div>`);
+
+        window.addEventListener('resize', resizeCanvas);
+
+    </script>
+</body>
+</html>
